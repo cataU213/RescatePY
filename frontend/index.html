@@ -1879,15 +1879,15 @@
                 <!--
                     JavaScript cargará aquí las ayudas generales.
                     Cada tarjeta podrá mostrar:
-                    - artículo
-                    - cantidad
-                    - donante
-                    - ciudad
-                    - estado
-                    - receptor
-                    - responsable
-                    - fecha/hora de reserva
-                    - fecha/hora de retiro
+- artículo
+- cantidad
+- donante
+- ciudad
+- estado
+- receptor
+- responsable
+- fecha/hora de reserva
+- fecha/hora de retiro
                 -->
                 <div
                     id="helpAvailableItems"
@@ -2432,6 +2432,24 @@
                             <input id="registerDiners" type="number"
                                 min="1" step="1"
                                 placeholder="Ejemplo: 50">
+                        </div>
+
+                        <!-- Documento de respaldo institucional -->
+                        <div class="campo-donacion">
+                            <label for="registerDocumentPdf">
+                                Documento de respaldo (PDF)
+                            </label>
+
+                            <input
+                                id="registerDocumentPdf"
+                                name="documento"
+                                type="file"
+                                accept=".pdf,application/pdf">
+
+                            <small>
+                                Adjuntá el documento oficial para verificar
+                                los datos de la organización.
+                            </small>
                         </div>
 
 

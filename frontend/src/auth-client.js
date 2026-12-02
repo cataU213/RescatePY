@@ -87,7 +87,10 @@
     // MODAL DE AUTENTICACIÓN
     // =====================================================
 
+    let registroEnCurso = false;
+
     function abrirAcceso(modo = "login") {
+        if (registroEnCurso) return;
         const modal = document.getElementById("authModal");
 
         modal?.classList.add("activo");
@@ -96,6 +99,7 @@
     }
 
     function cerrarAcceso() {
+        if (registroEnCurso) return;
         document.getElementById("authModal")
             ?.classList.remove("activo");
 
@@ -105,6 +109,7 @@
     }
 
     function cambiarModo(modo) {
+        if (registroEnCurso) return;
         const login = document.getElementById("loginForm");
         const registro = document.getElementById("registerForm");
         const titulo = document.getElementById("authTitle");
@@ -473,6 +478,7 @@
 
         // Activa los campos correspondientes al tipo de cuenta.
         function seleccionarTipoCuenta(tipo) {
+            if (registroEnCurso) return;
             const esOrganizacion = tipo === "ORGANIZACION";
 
             if (tipoCuentaInput) {
@@ -498,7 +504,8 @@
                 ["registerDepartment", true],
                 ["registerDistrict", true],
                 ["registerAddress", true],
-                ["registerDiners", true]
+                ["registerDiners", true],
+                ["registerDocumentPdf", true]
             ];
 
             campos.forEach(([id, obligatorio]) => {
@@ -532,6 +539,7 @@
             ?.addEventListener("submit", async (evento) => {
 
                 evento.preventDefault();
+                if (registroEnCurso) return;
 
                 const mensaje = document.getElementById("authMessage");
 
@@ -593,9 +601,34 @@
                         Number(document.getElementById("registerDiners").value);
                 }
 
+                const controles = [...evento.currentTarget.querySelectorAll("input, button, select, textarea"),
+                    ...["authTabLogin", "authTabRegister", "closeAuth"].map(id => document.getElementById(id)).filter(Boolean)];
+                const estados = controles.map(campo => campo.disabled);
+                const boton = evento.currentTarget.querySelector('button[type="submit"]');
+                const textoBoton = boton?.textContent;
+                let irAlLogin = false;
+                registroEnCurso = true;
+                controles.forEach(campo => { campo.disabled = true; });
+                if (boton) boton.textContent = tipoCuenta === "ORGANIZACION" ? "Validando documento..." : "Registrando...";
+                if (mensaje) mensaje.textContent = tipoCuenta === "ORGANIZACION" ? "Validando documento y registro oficial..." : "Registrando cuenta...";
                 try {
-                    // Registro institucional sin carga de archivos ni OCR.
-                    const respuesta = await api("/auth/registro", { method: "POST", body: JSON.stringify(datosRegistro) });
+                    // Los donantes conservan el registro JSON.
+                    let body = JSON.stringify(datosRegistro);
+
+                    if (tipoCuenta === "ORGANIZACION") {
+                        const pdf = document.getElementById("registerDocumentPdf")?.files?.[0];
+                        if (!pdf || !/\.pdf$/i.test(pdf.name) || (pdf.type && pdf.type !== "application/pdf")) {
+                            throw new Error("Adjuntá un documento PDF válido.");
+                        }
+                        const formulario = new FormData();
+                        Object.entries(datosRegistro).forEach(([clave, valor]) => {
+                            formulario.append(clave, String(valor));
+                        });
+                        formulario.append("documento", pdf);
+                        body = formulario;
+                    }
+
+                    const respuesta = await api("/auth/registro", { method: "POST", body });
 
                     if (mensaje) {
                         mensaje.textContent = respuesta.mensaje ||
@@ -608,7 +641,7 @@
                     document.getElementById("loginEmail").value = datosRegistro.email;
 
                     if (tipoCuenta === "DONANTE" || respuesta.estadoValidacion === "APROBADO") {
-                        cambiarModo("login");
+                        irAlLogin = true;
                     } else {
                         // La cuenta pendiente permanece en el formulario para permitir otro envío con el mismo correo.
                         const passwordActual = document.getElementById("registerPassword");
@@ -621,6 +654,11 @@
                     if (mensaje) {
                         mensaje.textContent = error.message;
                     }
+                } finally {
+                    controles.forEach((campo, i) => { campo.disabled = estados[i]; });
+                    if (boton) boton.textContent = textoBoton;
+                    registroEnCurso = false;
+                    if (irAlLogin) cambiarModo("login");
                 }
             });
 

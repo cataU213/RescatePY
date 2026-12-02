@@ -7,6 +7,8 @@ require("dotenv").config();
 const path = require("path");
 
 const express = require("express");
+const multer = require("multer");
+const { extraerTextoDocumento, cerrarOCR } = require("./ocr-service");
 
 const cors = require("cors");
 
@@ -563,13 +565,94 @@ app.get("/api/estado", async (req, res) => {
 
 // Evita que dos solicitudes simultáneas cambien el mismo expediente.
 const registrosEnCurso = new Set();
-app.post("/api/auth/registro", async (req, res) => {
+
+// Recibir un solo PDF, únicamente en la ruta de registro.
+const recibirPDF = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 16, fieldSize: 4096, parts: 18 },
+    fileFilter(req, file, cb) {
+        if (file.mimetype !== "application/pdf" || !/\.pdf$/i.test(file.originalname)) {
+            return cb(new Error("Adjuntá un archivo PDF válido."));
+        }
+        cb(null, true);
+    }
+}).single("documento");
+
+function recibirRegistro(req, res, next) {
+    if (!req.is("multipart/form-data")) return next();
+    recibirPDF(req, res, error => {
+        if (error) return res.status(error.code === "LIMIT_FILE_SIZE" ? 413 : 400).json({
+            mensaje: "No se pudo recibir el PDF. Adjuntá un único PDF de hasta 5 MB."
+        });
+        next();
+    });
+}
+
+// Comparación textual conservadora: no certifica autenticidad documental.
+function normalizarDocumento(valor) {
+    return String(valor ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+        .toUpperCase().replace(/[^A-Z0-9]+/g, " ").trim()
+        .replace(/\bS A\b/g, "SA").replace(/\bS R L\b/g, "SRL");
+}
+
+function distanciaLevenshtein(a, b) {
+    const matriz = Array.from(
+        { length: a.length + 1 },
+        () => Array(b.length + 1).fill(0)
+    );
+
+    for (let i = 0; i <= a.length; i++) matriz[i][0] = i;
+    for (let j = 0; j <= b.length; j++) matriz[0][j] = j;
+
+    for (let i = 1; i <= a.length; i++) {
+        for (let j = 1; j <= b.length; j++) {
+            const costo = a[i - 1] === b[j - 1] ? 0 : 1;
+
+            matriz[i][j] = Math.min(
+                matriz[i - 1][j] + 1,
+                matriz[i][j - 1] + 1,
+                matriz[i - 1][j - 1] + costo
+            );
+        }
+    }
+
+    return matriz[a.length][b.length];
+}
+
+function coincideRepresentante(texto, nombre) {
+    const buscado = normalizarDocumento(nombre);
+    const palabras = texto.trim().split(/\s+/);
+    const cantidad = buscado.split(" ").length;
+
+    if (buscado.length < 20) {
+        return texto.includes(` ${buscado} `);
+    }
+
+    for (let i = 0; i <= palabras.length - cantidad; i++) {
+        const fragmento = palabras.slice(i, i + cantidad).join(" ");
+
+        const distancia = distanciaLevenshtein(buscado, fragmento);
+
+        const similitud = 1 - distancia /
+            Math.max(buscado.length, fragmento.length);
+
+        if (distancia <= 1 && similitud >= 0.95) return true;
+    }
+
+    return false;
+}
+
+let ocrEnCurso = false;
+app.post("/api/auth/registro", recibirRegistro, async (req, res) => {
     let conexion;
     let usuarioId = null;
     let correoBloqueado = null;
     let cuentaReutilizada = false;
 
     try {
+        if (!req.body || typeof req.body !== "object") {
+            return res.status(400).json({ mensaje: "Datos de registro inválidos." });
+        }
         const nombre = String(req.body.nombre || "").trim();
         const email = String(req.body.email || "").trim().toLowerCase();
         const password = String(req.body.password || "");
@@ -627,6 +710,56 @@ app.post("/api/auth/registro", async (req, res) => {
         registrosEnCurso.add(email);
         correoBloqueado = email;
 
+        // Validar el documento antes de consultar INAN o escribir en Oracle.
+        let validacionPDF = null;
+        if (tipoCuenta === "ORGANIZACION") {
+            if (!req.file || req.file.buffer.subarray(0, 5).toString("ascii") !== "%PDF-") {
+                return res.status(400).json({ mensaje: "Adjuntá un documento PDF válido." });
+            }
+            if (ocrEnCurso) return res.status(503).json({ mensaje: "El lector de documentos está ocupado. Reintentá en unos instantes." });
+            let resultadoOCR;
+            ocrEnCurso = true;
+            try {
+                resultadoOCR = await extraerTextoDocumento(req.file);
+                console.log("TEXTO OCR:", resultadoOCR.texto);
+            } catch (error) {
+                console.error("No se pudo procesar el PDF:", error.name);
+                return res.status(422).json({ mensaje: "No se pudo leer el PDF. Verificá que sea legible, sin contraseña y de hasta 10 páginas." });
+            } finally {
+                ocrEnCurso = false;
+            }
+            const texto = ` ${normalizarDocumento(resultadoOCR.texto)} `;
+            // Solo se contrastan datos que deben figurar en la habilitación.
+            // El RUC se confirma con la fuente oficial RE más abajo.
+            // Tipo, CI, teléfono y comensales son datos declarados.
+            const campos = {
+                "Razón social": nombreOrganizacion,
+                "Representante": representante,
+                "Departamento": departamento,
+                "Distrito": distrito,
+                "Dirección": direccion
+            };
+            const faltantes = Object.entries(campos).filter(([etiqueta, valor]) => {
+                const normalizado = normalizarDocumento(valor);
+                if (etiqueta === "Representante") {
+                    return !coincideRepresentante(texto, valor);
+                }
+
+                return !normalizado || !texto.includes(` ${normalizado} `);
+            }).map(([etiqueta]) => etiqueta);
+            const confianza = Number(resultadoOCR.confianza || 0);
+            validacionPDF = { coincide: faltantes.length === 0 && Number.isFinite(confianza) && confianza >= 70, confianza, faltantes };
+            if (!validacionPDF.coincide) {
+                return res.status(422).json({
+                    mensaje: confianza < 70 ? "El PDF no es suficientemente legible. Adjuntá una copia más clara."
+                        : "No se encontraron coincidencias en el PDF para: " + faltantes.join(", ") + ".",
+                    validacionPDF
+                });
+            }
+        } else if (req.file) {
+            return res.status(400).json({ mensaje: "Los donantes no necesitan adjuntar documentos." });
+        }
+
         // Resultado de la consulta oficial del INAN.
         let consultaINAN = null;
         let estadoOrganizacion = "PENDIENTE";
@@ -679,7 +812,7 @@ app.post("/api/auth/registro", async (req, res) => {
                 consultaINAN.estado === "APROBADO" &&
                 registroCoincidente;
 
-            // Activación por consulta RE, sin OCR ni afirmación de validación municipal.
+            // Activación únicamente después de coincidencia documental y confirmación oficial RE.
             estadoOrganizacion = verificacionCorrecta ? "ACTIVA" : "PENDIENTE";
 
             // Preparar la respuesta de la consulta oficial.
@@ -893,10 +1026,10 @@ app.post("/api/auth/registro", async (req, res) => {
         const aprobado = tipoCuenta === "ORGANIZACION" && consultaINAN?.verificado === true;
         return res.status(cuentaReutilizada ? 200 : 201).json({
             mensaje: tipoCuenta === "DONANTE" ? "Donante registrado correctamente." : aprobado
-                ? "Cuenta habilitada. Registro sanitario RE confirmado; sin OCR ni validación municipal o DNIT."
+                ? "Cuenta habilitada. Datos contrastados con el PDF y registro RE confirmado. Esto no certifica autenticidad documental ni validación municipal o DNIT."
                 : "No se confirmó el registro RE. Podés reintentar con el mismo correo y contraseña.",
             estadoValidacion: tipoCuenta === "DONANTE" ? null : aprobado ? "APROBADO" : "RECHAZADO",
-            consultaINAN, cuentaReutilizada,
+            consultaINAN, validacionPDF, cuentaReutilizada,
             usuario: { id: usuarioId, nombre, email, tipoCuenta, estadoCuenta: estadoCuentaInicial }
         });
 
@@ -2270,6 +2403,7 @@ async function iniciarServidor() {
 process.on("SIGINT", async () => {
 
     
+    await cerrarOCR().catch(() => {});
     await cerrarPool();
 
     process.exit(0);
@@ -2279,6 +2413,7 @@ process.on("SIGINT", async () => {
 process.on("SIGTERM", async () => {
 
     
+    await cerrarOCR().catch(() => {});
     await cerrarPool();
 
     process.exit(0);
